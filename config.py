@@ -1,0 +1,2 @@
+MAX_CHARS: int = 10_000
+MAX_ITERS: int = 10
