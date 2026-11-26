@@ -2,13 +2,23 @@ import argparse
 import os
 import sys
 
-from dotenv import load_dotenv
 from openai import OpenAI
 from openai.types.chat import ChatCompletionMessageParam
 
-from call_function import available_functions, call_function
+from agent import (
+    AgentCompleted,
+    AgentError,
+    AgentEvent,
+    AgentMaxIterationsReached,
+    ToolCallFinished,
+    ToolCallStarted,
+    UsageReported,
+    create_client,
+    create_initial_messages,
+    load_cli_env,
+    run_agent_turn,
+)
 from config import MAX_ITERS
-from prompts import system_prompt
 
 
 def main() -> None:
@@ -17,73 +27,48 @@ def main() -> None:
     parser.add_argument("--verbose", action="store_true", help="Enable verbose output")
     args = parser.parse_args()
 
-    
-    load_dotenv()
-    api_key: str | None = os.environ.get("LLM_API_KEY")
+    api_key: str | None = load_cli_env()
     if not api_key:
         raise RuntimeError("LLM_API_KEY environment variable not set")
 
-    client: OpenAI = OpenAI(
-        base_url="https://openrouter.ai/api/v1",
-        api_key=api_key,
-    )
+    client: OpenAI = create_client(api_key)
+    messages: list[ChatCompletionMessageParam] = create_initial_messages()
 
-    messages: list[ChatCompletionMessageParam] = [
-        {"role": "system", "content": system_prompt},
-        {"role": "user", "content": args.user_prompt},
-    ]
     if args.verbose:
         print(f"User prompt: {args.user_prompt}\n")
 
-    
-    for _ in range(MAX_ITERS):
-        try:
-            final_response = generate_content(client, messages, args.verbose)
-            if final_response:
-                print("Final response:")
-                print(final_response)
-                return
-        except Exception as e: #noqa
-            print(f"Error in generate_content: {e}")
-    
-    print(f"Maximum iterations ({MAX_ITERS}) reached")
-    sys.exit(1)
+    def handle_event(event: AgentEvent) -> None:
+        if isinstance(event, UsageReported) and args.verbose:
+            print("Prompt tokens:", event.prompt_tokens)
+            print("Response tokens:", event.completion_tokens)
+        elif isinstance(event, ToolCallStarted):
+            if not args.verbose:
+                print(f" - Calling function: {event.name}")
+            else:
+                print(f" - Calling function: {event.name}({event.arguments})")
+        elif isinstance(event, ToolCallFinished) and args.verbose:
+            print(f"-> {event.result}")
+        elif isinstance(event, AgentError):
+            print(f"Error in generate_content: {event.message}")
 
-
-
-def generate_content(client: OpenAI, messages: list, verbose: bool) -> str | None:
-    response = client.chat.completions.create(
-        model="openrouter/free",
+    outcome = run_agent_turn(
+        client=client,
         messages=messages,
-        tools=available_functions,
-        temperature=0,
+        user_prompt=args.user_prompt,
+        working_directory=os.getcwd(),
+        max_iters=MAX_ITERS,
+        on_event=handle_event,
     )
-    if not response.usage:
-        raise RuntimeError("API response appears to be malformed")
 
-    if verbose:
-        print("Prompt tokens:", response.usage.prompt_tokens)
-        print("Response tokens:", response.usage.completion_tokens)
+    if isinstance(outcome, AgentCompleted):
+        print("Final response:")
+        print(outcome.content)
+        return
 
-    message = response.choices[0].message
-    messages.append(message)
+    if isinstance(outcome, AgentMaxIterationsReached):
+        print(f"Maximum iterations ({MAX_ITERS}) reached")
+        sys.exit(1)
 
-    if not message.tool_calls:
-        return message.content
-
-    for tool_call in message.tool_calls:
-            if tool_call.type != "function":
-                continue
-            result_message = call_function(tool_call, verbose)
-            if not result_message.get("content"):
-                raise RuntimeError(f"Empty function response for {tool_call.function.name}")
-            if verbose:
-                print(f"-> {result_message['content']}")
-            messages.append(result_message)
-    
-    return None
-
-            
 
 if __name__ == "__main__":
     main()

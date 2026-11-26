@@ -24,14 +24,39 @@ function_map: dict[str, Callable[..., str]] = {
 }
 
 
-def call_function(tool_call, verbose: bool = False) -> dict:
-    function_name = tool_call.function.name
-    function_args = json.loads(tool_call.function.arguments or "{}")
+def parse_tool_arguments(raw_arguments: str | None) -> tuple[dict, str | None]:
+    """Parse JSON tool arguments, returning `(args_dict, error_message)`."""
+    try:
+        parsed = json.loads(raw_arguments or "{}")
+    except json.JSONDecodeError as exc:
+        return {}, f"Invalid JSON arguments: {exc}"
+    if not isinstance(parsed, dict):
+        return {}, "Tool arguments must decode to a JSON object"
+    return parsed, None
 
+
+def call_function(
+    tool_call,
+    verbose: bool = False,
+    working_directory: str | None = None,
+    log_callback: Callable[[str], None] | None = None,
+) -> dict:
+    """Execute a tool call inside `working_directory` and return a tool message."""
+    function_name = tool_call.function.name
+    function_args, parse_error = parse_tool_arguments(tool_call.function.arguments)
+
+    emit = log_callback if log_callback is not None else print
     if not verbose:
-        print(f" - Calling function: {function_name}")
+        emit(f" - Calling function: {function_name}")
     else:
-        print(f" - Calling function: {function_name}({function_args})")
+        emit(f" - Calling function: {function_name}({function_args})")
+
+    if parse_error is not None:
+        return {
+            "role": "tool",
+            "tool_call_id": tool_call.id,
+            "content": f"Error: {parse_error}",
+        }
 
     if function_name not in function_map:
         return {
@@ -39,9 +64,14 @@ def call_function(tool_call, verbose: bool = False) -> dict:
             "tool_call_id": tool_call.id,
             "content": f"Error: Unknown function: {function_name}",
         }
-    function_args["working_directory"] = os.getcwd()
 
-    result = function_map[function_name](**function_args)
+    call_args = dict(function_args)
+    call_args["working_directory"] = working_directory or os.getcwd()
+
+    try:
+        result = function_map[function_name](**call_args)
+    except TypeError as exc:
+        result = f"Error: Invalid arguments for {function_name}: {exc}"
 
     return {
         "role": "tool",
