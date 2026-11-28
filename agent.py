@@ -15,6 +15,8 @@ from config import DEFAULT_BASE_URL, DEFAULT_MODEL, MAX_ITERS
 from prompts import system_prompt
 
 API_KEY_ENV_VAR = "LLM_API_KEY"
+BASE_URL_ENV_VAR = "LLM_BASE_URL"
+MODEL_ENV_VAR = "LLM_MODEL"
 
 
 @dataclass(frozen=True)
@@ -22,6 +24,21 @@ class ApiKeyStatus:
     api_key: str | None
     source: str
     masked: str
+
+    @property
+    def is_configured(self) -> bool:
+        return bool(self.api_key)
+
+
+@dataclass(frozen=True)
+class LlmConfig:
+    api_key: str | None
+    key_source: str
+    masked_key: str
+    base_url: str
+    base_url_source: str
+    model: str
+    model_source: str
 
     @property
     def is_configured(self) -> bool:
@@ -115,48 +132,87 @@ def get_global_env_path() -> Path:
     return base / "ai-agent" / ".env"
 
 
-def _read_key_from_env_file(env_path: Path) -> str | None:
+def _read_value_from_env_file(env_path: Path, env_var: str) -> str | None:
     if not env_path.is_file():
         return None
     values = dotenv_values(env_path)
-    value = values.get(API_KEY_ENV_VAR)
+    value = values.get(env_var)
     return value.strip() if value and value.strip() else None
+
+
+def _resolve_setting(
+    env_var: str,
+    *,
+    working_directory: str | Path | None = None,
+    session_value: str | None = None,
+    default: str | None = None,
+) -> tuple[str | None, str]:
+    """Resolve a setting in order: session override, env var, workspace .env, global config, default."""
+    if session_value and session_value.strip():
+        return session_value.strip(), "session"
+
+    env_val = os.environ.get(env_var)
+    if env_val and env_val.strip():
+        return env_val.strip(), "env"
+
+    target_dir = Path(working_directory) if working_directory is not None else Path.cwd()
+    ws_val = _read_value_from_env_file(target_dir.resolve() / ".env", env_var)
+    if ws_val:
+        return ws_val, "workspace .env"
+
+    global_val = _read_value_from_env_file(get_global_env_path(), env_var)
+    if global_val:
+        return global_val, "global .env"
+
+    if default is not None:
+        return default, "default"
+    return None, "missing"
 
 
 def resolve_api_key(
     working_directory: str | Path | None = None,
     session_api_key: str | None = None,
 ) -> ApiKeyStatus:
-    """Resolve LLM_API_KEY in order: session override, env var, workspace .env, global config."""
-    if session_api_key and session_api_key.strip():
-        clean = session_api_key.strip()
-        return ApiKeyStatus(api_key=clean, source="session", masked=mask_api_key(clean))
+    api_key, source = _resolve_setting(
+        API_KEY_ENV_VAR,
+        working_directory=working_directory,
+        session_value=session_api_key,
+    )
+    return ApiKeyStatus(api_key=api_key, source=source, masked=mask_api_key(api_key))
 
-    env_val = os.environ.get(API_KEY_ENV_VAR)
-    if env_val and env_val.strip():
-        clean = env_val.strip()
-        return ApiKeyStatus(api_key=clean, source="env", masked=mask_api_key(clean))
 
-    target_dir = Path(working_directory) if working_directory is not None else Path.cwd()
-    ws_env = target_dir.resolve() / ".env"
-    ws_val = _read_key_from_env_file(ws_env)
-    if ws_val:
-        return ApiKeyStatus(
-            api_key=ws_val,
-            source="workspace .env",
-            masked=mask_api_key(ws_val),
-        )
-
-    global_env = get_global_env_path()
-    global_val = _read_key_from_env_file(global_env)
-    if global_val:
-        return ApiKeyStatus(
-            api_key=global_val,
-            source="global .env",
-            masked=mask_api_key(global_val),
-        )
-
-    return ApiKeyStatus(api_key=None, source="missing", masked="Not set")
+def resolve_llm_config(
+    working_directory: str | Path | None = None,
+    *,
+    session_api_key: str | None = None,
+    session_base_url: str | None = None,
+    session_model: str | None = None,
+) -> LlmConfig:
+    key_status = resolve_api_key(
+        working_directory=working_directory,
+        session_api_key=session_api_key,
+    )
+    base_url, base_url_source = _resolve_setting(
+        BASE_URL_ENV_VAR,
+        working_directory=working_directory,
+        session_value=session_base_url,
+        default=DEFAULT_BASE_URL,
+    )
+    model, model_source = _resolve_setting(
+        MODEL_ENV_VAR,
+        working_directory=working_directory,
+        session_value=session_model,
+        default=DEFAULT_MODEL,
+    )
+    return LlmConfig(
+        api_key=key_status.api_key,
+        key_source=key_status.source,
+        masked_key=key_status.masked,
+        base_url=base_url or DEFAULT_BASE_URL,
+        base_url_source=base_url_source,
+        model=model or DEFAULT_MODEL,
+        model_source=model_source,
+    )
 
 
 def load_cli_env() -> str | None:
@@ -164,14 +220,39 @@ def load_cli_env() -> str | None:
     return resolve_api_key(working_directory=os.getcwd()).api_key
 
 
-def save_api_key(
-    api_key: str,
+def load_cli_config(
+    working_directory: str | Path | None = None,
+    *,
+    base_url: str | None = None,
+    model: str | None = None,
+) -> LlmConfig:
+    load_dotenv()
+    return resolve_llm_config(
+        working_directory=working_directory or os.getcwd(),
+        session_base_url=base_url,
+        session_model=model,
+    )
+
+
+def save_llm_config(
     target: Literal["workspace", "global"],
     working_directory: str | Path | None = None,
+    *,
+    api_key: str | None = None,
+    base_url: str | None = None,
+    model: str | None = None,
 ) -> Path:
-    clean_key = api_key.strip()
-    if not clean_key:
-        raise ValueError("API key cannot be empty")
+    updates: dict[str, str] = {}
+    for env_var, value in (
+        (API_KEY_ENV_VAR, api_key),
+        (BASE_URL_ENV_VAR, base_url),
+        (MODEL_ENV_VAR, model),
+    ):
+        if value is not None and value.strip():
+            updates[env_var] = value.strip()
+
+    if not updates:
+        raise ValueError("At least one setting must be non-empty")
 
     if target == "workspace":
         base = Path(working_directory or os.getcwd()).resolve()
@@ -187,9 +268,25 @@ def save_api_key(
     else:
         os.chmod(env_path, 0o600)
 
-    set_key(str(env_path), API_KEY_ENV_VAR, clean_key)
+    for env_var, value in updates.items():
+        set_key(str(env_path), env_var, value)
     os.chmod(env_path, 0o600)
     return env_path
+
+
+def save_api_key(
+    api_key: str,
+    target: Literal["workspace", "global"],
+    working_directory: str | Path | None = None,
+) -> Path:
+    clean_key = api_key.strip()
+    if not clean_key:
+        raise ValueError("API key cannot be empty")
+    return save_llm_config(
+        target=target,
+        working_directory=working_directory,
+        api_key=clean_key,
+    )
 
 
 def create_client(api_key: str, base_url: str = DEFAULT_BASE_URL) -> OpenAI:

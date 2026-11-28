@@ -16,10 +16,11 @@ Start the terminal UI from any directory:
 ai-agent-ui
 ```
 
-You can also pass a working directory and `--verbose`:
+You can also pass a working directory, provider endpoint, model, and `--verbose`:
 
 ```bash
 ai-agent-ui /path/to/your-project --verbose
+ai-agent-ui --base-url https://api.openai.com/v1 --model gpt-4o-mini
 ```
 
 For development without a global install:
@@ -32,7 +33,8 @@ uv run ai-agent-ui
 ### UI controls
 
 - `Ctrl+D` or `/dir [path]` to change the working directory
-- `Ctrl+K` or `/key` to set `LLM_API_KEY` (session-only, workspace `.env`, or `~/.config/ai-agent/.env`)
+- `Ctrl+K` or `/key` (`/provider`) to set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL` (session-only, workspace `.env`, or `~/.config/ai-agent/.env`)
+- `/model <name>` and `/base-url <url>` to switch model or provider endpoint for the session
 - `Ctrl+V` or `/verbose` to toggle verbose tool arguments, output, and token counts
 - `Ctrl+O` or `/logs` to toggle the log pane
 - `Ctrl+L` or `/clear` to reset the conversation
@@ -46,21 +48,26 @@ Run a single prompt from any workspace:
 ai-agent "Explain the files in this directory" --verbose
 ```
 
-Set `LLM_API_KEY` in the environment, in a `.env` file in the directory where `ai-agent` is run, or in `~/.config/ai-agent/.env`. Tool calls operate relative to the current working directory.
-
-For example:
+Or override the provider and model:
 
 ```bash
-uv tool install /path/to/ai-agent
-cd /path/to/your-project
-export LLM_API_KEY="your-api-key"
-ai-agent "Explain this project"
+ai-agent "Explain this project" --base-url https://api.openai.com/v1 --model gpt-4o-mini
 ```
 
-Or create a `.env` file in the directory where the command is run:
+### Provider configuration
+
+Both tools work with any OpenAI-compatible API endpoint using these environment variables (or `.env` entries):
+
+- `LLM_API_KEY`: API key for your provider (required; for local servers like Ollama, any non-empty value such as `ollama` works)
+- `LLM_BASE_URL`: OpenAI-compatible base URL (defaults to `https://openrouter.ai/api/v1`)
+- `LLM_MODEL`: model ID to request (defaults to `openrouter/free`)
+
+For example, create a `.env` file in the directory where the command is run (or configure via `/key` in `ai-agent-ui`):
 
 ```dotenv
 LLM_API_KEY=your-api-key
+LLM_BASE_URL=https://openrouter.ai/api/v1
+LLM_MODEL=openrouter/free
 ```
 
 Do not commit `.env` or share API keys.

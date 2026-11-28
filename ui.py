@@ -32,12 +32,14 @@ from textual.widgets import (
 
 from agent import (
     API_KEY_ENV_VAR,
+    BASE_URL_ENV_VAR,
+    MODEL_ENV_VAR,
     AgentCancelled,
     AgentCompleted,
     AgentError,
     AgentEvent,
     AgentMaxIterationsReached,
-    ApiKeyStatus,
+    LlmConfig,
     ToolCallFinished,
     ToolCallStarted,
     TurnStarted,
@@ -46,11 +48,11 @@ from agent import (
     create_initial_messages,
     get_global_env_path,
     mask_api_key,
-    resolve_api_key,
+    resolve_llm_config,
     run_agent_turn,
-    save_api_key,
+    save_llm_config,
 )
-from config import DEFAULT_MODEL, MAX_ITERS
+from config import DEFAULT_BASE_URL, DEFAULT_MODEL, MAX_ITERS
 
 MAX_LOG_RESULT_CHARS = 4_000
 MAX_COMPACT_PREVIEW_CHARS = 120
@@ -69,6 +71,8 @@ TOOL_DISPLAY_NAMES = {
 class ApiKeyModalResult:
     action: Literal["set", "clear"]
     api_key: str = ""
+    base_url: str = ""
+    model: str = ""
     target: Literal["session", "workspace", "global"] = "session"
 
 
@@ -347,8 +351,17 @@ class ApiKeyScreen(ModalScreen[ApiKeyModalResult | None]):
         border: tall #33312E;
         color: #ECEBE4;
     }
-    #api-key-input:focus {
+    #api-key-input:focus, #base-url-input:focus, #model-input:focus {
         border: tall #39FF14;
+    }
+    .provider-field-label {
+        margin-top: 1;
+        text-style: bold;
+    }
+    .provider-input {
+        background: #141413;
+        border: tall #33312E;
+        color: #ECEBE4;
     }
     #btn-toggle-secret {
         margin-left: 1;
@@ -393,30 +406,46 @@ class ApiKeyScreen(ModalScreen[ApiKeyModalResult | None]):
     }
     """
 
-    def __init__(self, status: ApiKeyStatus, working_directory: Path, has_session_key: bool) -> None:
+    def __init__(self, config: LlmConfig, working_directory: Path, has_session_key: bool) -> None:
         super().__init__()
-        self.status = status
+        self.config = config
         self.working_directory = working_directory
         self.has_session_key = has_session_key
 
     def compose(self) -> ComposeResult:
         ws_env = self.working_directory / ".env"
         global_env = get_global_env_path()
-        if self.status.is_configured:
-            status_text = f"Active key: {self.status.masked} ({self.status.source})"
+        if self.config.is_configured:
+            status_text = f"Active key: {self.config.masked_key} ({self.config.key_source})"
+            key_placeholder = f"Leave blank to keep {self.config.masked_key}..."
         else:
             status_text = f"{API_KEY_ENV_VAR} is not set."
+            key_placeholder = f"Enter {API_KEY_ENV_VAR}..."
 
         with Vertical(id="key-dialog"):
-            yield Label(f"{API_KEY_ENV_VAR}", id="key-title")
+            yield Label("LLM Provider & API Key", id="key-title")
             yield Static(status_text, id="key-status")
             with Horizontal(id="key-input-row"):
                 yield Input(
                     password=True,
-                    placeholder=f"Enter {API_KEY_ENV_VAR}...",
+                    placeholder=key_placeholder,
                     id="api-key-input",
                 )
                 yield Button("Show", id="btn-toggle-secret")
+            yield Label(f"Base URL ({BASE_URL_ENV_VAR})", classes="provider-field-label")
+            yield Input(
+                value=self.config.base_url,
+                placeholder=DEFAULT_BASE_URL,
+                id="base-url-input",
+                classes="provider-input",
+            )
+            yield Label(f"Model ({MODEL_ENV_VAR})", classes="provider-field-label")
+            yield Input(
+                value=self.config.model,
+                placeholder=DEFAULT_MODEL,
+                id="model-input",
+                classes="provider-input",
+            )
             yield Label("Save to", id="key-target-label")
             with RadioSet(id="key-target-radio"):
                 yield RadioButton("Session only (memory)", value=True)
@@ -452,22 +481,37 @@ class ApiKeyScreen(ModalScreen[ApiKeyModalResult | None]):
         return "session"
 
     def _apply_key(self) -> None:
-        key_input = self.query_one("#api-key-input", Input)
-        key_value = key_input.value.strip()
-        if not key_value:
-            error_label = self.query_one("#key-error", Label)
+        key_value = self.query_one("#api-key-input", Input).value.strip()
+        base_url = self.query_one("#base-url-input", Input).value.strip()
+        model = self.query_one("#model-input", Input).value.strip()
+        error_label = self.query_one("#key-error", Label)
+
+        if not key_value and not self.config.is_configured:
             error_label.update(f"{API_KEY_ENV_VAR} cannot be empty.")
             error_label.display = True
             return
+        if not base_url:
+            error_label.update(f"{BASE_URL_ENV_VAR} cannot be empty.")
+            error_label.display = True
+            return
+        if not model:
+            error_label.update(f"{MODEL_ENV_VAR} cannot be empty.")
+            error_label.display = True
+            return
+
         self.dismiss(
             ApiKeyModalResult(
                 action="set",
                 api_key=key_value,
+                base_url=base_url,
+                model=model,
                 target=self._selected_target(),
             )
         )
 
     @on(Input.Submitted, "#api-key-input")
+    @on(Input.Submitted, "#base-url-input")
+    @on(Input.Submitted, "#model-input")
     def handle_submit(self) -> None:
         self._apply_key()
 
@@ -789,14 +833,18 @@ class AgentTUI(App):
         working_directory: Path | None = None,
         *,
         verbose: bool = False,
-        model: str = DEFAULT_MODEL,
+        base_url: str | None = None,
+        model: str | None = None,
     ) -> None:
         super().__init__()
         self.working_directory: Path = (working_directory or Path.cwd()).resolve()
         self.verbose: bool = verbose
-        self.model: str = model
         self.session_api_key: str | None = None
+        self.session_base_url: str | None = base_url
+        self.session_model: str | None = model
         self.session_key_origin: str | None = None
+        self.session_base_url_origin: str | None = None
+        self.session_model_origin: str | None = None
         self.messages: list[ChatCompletionMessageParam] = create_initial_messages()
         self.agent_running: bool = False
         self._cancel_event: threading.Event | None = None
@@ -861,30 +909,47 @@ class AgentTUI(App):
         if self._cancel_event is not None:
             self._cancel_event.set()
 
-    def _current_key_status(self) -> ApiKeyStatus:
-        status = resolve_api_key(
+    def _current_llm_config(self) -> LlmConfig:
+        cfg = resolve_llm_config(
             working_directory=self.working_directory,
             session_api_key=self.session_api_key,
+            session_base_url=self.session_base_url,
+            session_model=self.session_model,
         )
-        if self.session_api_key and self.session_key_origin:
-            return ApiKeyStatus(
-                api_key=status.api_key,
-                source=self.session_key_origin,
-                masked=status.masked,
-            )
-        return status
+        return LlmConfig(
+            api_key=cfg.api_key,
+            key_source=(
+                self.session_key_origin
+                if self.session_api_key and self.session_key_origin
+                else cfg.key_source
+            ),
+            masked_key=cfg.masked_key,
+            base_url=cfg.base_url,
+            base_url_source=(
+                self.session_base_url_origin
+                if self.session_base_url and self.session_base_url_origin
+                else cfg.base_url_source
+            ),
+            model=cfg.model,
+            model_source=(
+                self.session_model_origin
+                if self.session_model and self.session_model_origin
+                else cfg.model_source
+            ),
+        )
 
     def _format_welcome_meta(self) -> str:
-        status = self._current_key_status()
+        cfg = self._current_llm_config()
         short_dir = _shorten_path(self.working_directory)
         key_line = (
-            f"[#7BB274]ok[/#7BB274]  key: {escape(status.masked)} ({escape(status.source)})"
-            if status.is_configured
+            f"[#7BB274]ok[/#7BB274]  key: {escape(cfg.masked_key)} ({escape(cfg.key_source)})"
+            if cfg.is_configured
             else "[#E5A93C]![/#E5A93C]   key: unset - run /key or Ctrl+K"
         )
         return (
-            f"[bold #39FF14]ai-agent[/bold #39FF14]  [dim]({escape(self.model)})[/dim]\n"
+            f"[bold #39FF14]ai-agent[/bold #39FF14]  [dim]({escape(cfg.model)})[/dim]\n"
             f"[dim]cwd:[/dim] {escape(short_dir)}\n"
+            f"[dim]api:[/dim] {escape(cfg.base_url)}\n"
             f"{key_line}"
         )
 
@@ -921,14 +986,14 @@ class AgentTUI(App):
             self.query_one("#prompt-input", PromptInput).focus()
 
     def _refresh_status_indicators(self) -> None:
-        status = self._current_key_status()
+        cfg = self._current_llm_config()
 
         dir_btn = self.query_one("#btn-dir", Button)
         dir_btn.label = f"dir: {self._dir_chip_label()}"
 
         key_btn = self.query_one("#btn-key", Button)
-        if status.is_configured:
-            key_btn.label = f"key: {status.source}"
+        if cfg.is_configured:
+            key_btn.label = f"key: {cfg.key_source}"
             key_btn.remove_class("missing")
         else:
             key_btn.label = "key: unset"
@@ -1131,12 +1196,16 @@ class AgentTUI(App):
         self._focus_prompt()
 
     def action_configure_api_key(self) -> None:
-        status = self._current_key_status()
+        cfg = self._current_llm_config()
+        has_session_override = any(
+            v is not None
+            for v in (self.session_api_key, self.session_base_url, self.session_model)
+        )
         self.push_screen(
             ApiKeyScreen(
-                status=status,
+                config=cfg,
                 working_directory=self.working_directory,
-                has_session_key=self.session_api_key is not None,
+                has_session_key=has_session_override,
             ),
             callback=self._on_api_key_configured,
         )
@@ -1147,52 +1216,80 @@ class AgentTUI(App):
             return
         if result.action == "clear":
             self.session_api_key = None
+            self.session_base_url = None
+            self.session_model = None
             self.session_key_origin = None
+            self.session_base_url_origin = None
+            self.session_model_origin = None
             self._refresh_status_indicators()
-            self._log_system("cleared session API key")
-            self._append_system_note("Cleared session API key.")
+            self._log_system("cleared session provider settings")
+            self._append_system_note("Cleared session provider overrides.")
             self._focus_prompt()
             return
 
         if result.target == "session":
-            self.session_api_key = result.api_key
-            self.session_key_origin = "session"
+            if result.api_key:
+                self.session_api_key = result.api_key
+                self.session_key_origin = "session"
+            self.session_base_url = result.base_url
+            self.session_base_url_origin = "session"
+            self.session_model = result.model
+            self.session_model_origin = "session"
             self._refresh_status_indicators()
             self._log_system(
-                f"set {API_KEY_ENV_VAR} for session ({mask_api_key(result.api_key)})"
+                f"updated session provider url={result.base_url} model={result.model}"
             )
             self._append_system_note(
-                f"Set {API_KEY_ENV_VAR} for current session ({mask_api_key(result.api_key)})."
+                f"Updated session provider: {result.model} @ {result.base_url}"
             )
             self._focus_prompt()
             return
 
         try:
-            saved_path = save_api_key(
-                result.api_key,
+            saved_path = save_llm_config(
                 target=result.target,
                 working_directory=self.working_directory,
+                api_key=result.api_key or None,
+                base_url=result.base_url,
+                model=result.model,
             )
         except OSError as exc:
-            self.notify(f"Failed to save API key: {exc}", severity="error")
-            self._log_line(f"[#E06C75][err][/#E06C75] failed saving API key: {escape(str(exc))}")
+            self.notify(f"Failed to save settings: {exc}", severity="error")
+            self._log_line(f"[#E06C75][err][/#E06C75] failed saving settings: {escape(str(exc))}")
             self._focus_prompt()
             return
 
-        env_val = os.environ.get(API_KEY_ENV_VAR)
         origin_label = "workspace .env" if result.target == "workspace" else "global .env"
-        if env_val and env_val.strip() != result.api_key:
-            self.session_api_key = result.api_key
-            self.session_key_origin = origin_label
+        if result.api_key:
+            env_key = os.environ.get(API_KEY_ENV_VAR)
+            if env_key and env_key.strip() != result.api_key:
+                self.session_api_key = result.api_key
+                self.session_key_origin = origin_label
+            else:
+                self.session_api_key = None
+                self.session_key_origin = None
+
+        env_url = os.environ.get(BASE_URL_ENV_VAR)
+        if env_url and env_url.strip() != result.base_url:
+            self.session_base_url = result.base_url
+            self.session_base_url_origin = origin_label
         else:
-            self.session_api_key = None
-            self.session_key_origin = None
+            self.session_base_url = None
+            self.session_base_url_origin = None
+
+        env_model = os.environ.get(MODEL_ENV_VAR)
+        if env_model and env_model.strip() != result.model:
+            self.session_model = result.model
+            self.session_model_origin = origin_label
+        else:
+            self.session_model = None
+            self.session_model_origin = None
 
         self._refresh_status_indicators()
         self._log_system(
-            f"saved {API_KEY_ENV_VAR} ({mask_api_key(result.api_key)}) to {saved_path}"
+            f"saved provider settings to {saved_path} (url={result.base_url} model={result.model})"
         )
-        self._append_system_note(f"Saved {API_KEY_ENV_VAR} to {saved_path}.")
+        self._append_system_note(f"Saved provider settings to {saved_path}.")
         self._focus_prompt()
 
     def action_toggle_verbose(self) -> None:
@@ -1297,8 +1394,32 @@ class AgentTUI(App):
                 self.action_choose_directory()
             return True
 
-        if cmd == "/key":
+        if cmd in ("/key", "/provider"):
             self.action_configure_api_key()
+            return True
+
+        if cmd == "/model":
+            if arg:
+                self.session_model = arg
+                self.session_model_origin = "session"
+                self._refresh_status_indicators()
+                self._log_system(f"model={arg}")
+                self._append_system_note(f"Model set to {arg} for this session.")
+            else:
+                cfg = self._current_llm_config()
+                self._append_system_note(f"Current model: {cfg.model} ({cfg.model_source})")
+            return True
+
+        if cmd in ("/base-url", "/url"):
+            if arg:
+                self.session_base_url = arg
+                self.session_base_url_origin = "session"
+                self._refresh_status_indicators()
+                self._log_system(f"base_url={arg}")
+                self._append_system_note(f"Base URL set to {arg} for this session.")
+            else:
+                cfg = self._current_llm_config()
+                self._append_system_note(f"Current base URL: {cfg.base_url} ({cfg.base_url_source})")
             return True
 
         if cmd == "/verbose":
@@ -1321,12 +1442,14 @@ class AgentTUI(App):
             help_md = (
                 "Commands:\n"
                 "- `/dir [path]` - pick or set working directory\n"
-                "- `/key` - set `LLM_API_KEY` (session, workspace `.env`, or global)\n"
+                "- `/key` (`/provider`) - set `LLM_API_KEY`, `LLM_BASE_URL`, and `LLM_MODEL`\n"
+                "- `/model [name]` - view or set model for this session\n"
+                "- `/base-url [url]` - view or set API base URL for this session\n"
                 "- `/verbose` - toggle verbose tool args, outputs, and token counts\n"
                 "- `/logs` - toggle the log pane\n"
                 "- `/clear` - reset conversation\n"
                 "- `/quit` - exit\n\n"
-                "Keys: `Ctrl+D` dir, `Ctrl+K` key, `Ctrl+V` verbose, "
+                "Keys: `Ctrl+D` dir, `Ctrl+K` key/provider, `Ctrl+V` verbose, "
                 "`Ctrl+O` logs, `Ctrl+L` clear, `Esc` stop, `Ctrl+Q` quit"
             )
             self._append_assistant_turn(help_md)
@@ -1353,8 +1476,8 @@ class AgentTUI(App):
             )
             return
 
-        status = self._current_key_status()
-        if not status.is_configured or not status.api_key:
+        cfg = self._current_llm_config()
+        if not cfg.is_configured or not cfg.api_key:
             self.notify(
                 f"{API_KEY_ENV_VAR} is not set.",
                 severity="warning",
@@ -1377,14 +1500,16 @@ class AgentTUI(App):
 
         self._log_line(
             f"[bold #39FF14]run started[/bold #39FF14] "
-            f"[dim]dir={escape(str(self.working_directory))} model={escape(self.model)}[/dim]"
+            f"[dim]dir={escape(str(self.working_directory))} model={escape(cfg.model)} url={escape(cfg.base_url)}[/dim]"
         )
         if self.verbose:
             self._log_line(f"[dim]prompt:[/dim] {escape(prompt)}")
 
         self._cancel_event = threading.Event()
         self._run_agent_worker(
-            api_key=status.api_key,
+            api_key=cfg.api_key,
+            base_url=cfg.base_url,
+            model=cfg.model,
             prompt=prompt,
             working_directory=self.working_directory,
             cancel_event=self._cancel_event,
@@ -1394,11 +1519,13 @@ class AgentTUI(App):
     def _run_agent_worker(
         self,
         api_key: str,
+        base_url: str,
+        model: str,
         prompt: str,
         working_directory: Path,
         cancel_event: threading.Event,
     ) -> None:
-        client = create_client(api_key)
+        client = create_client(api_key, base_url=base_url)
 
         def on_event(event: AgentEvent) -> None:
             if self._unmounted:
@@ -1414,7 +1541,7 @@ class AgentTUI(App):
                 messages=self.messages,
                 user_prompt=prompt,
                 working_directory=working_directory,
-                model=self.model,
+                model=model,
                 max_iters=MAX_ITERS,
                 on_event=on_event,
                 cancel_event=cancel_event,
@@ -1540,9 +1667,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="Enable verbose tool and token logs on startup",
     )
     parser.add_argument(
+        "--base-url",
+        default=None,
+        help=f"OpenAI-compatible API base URL (env: {BASE_URL_ENV_VAR}, default: {DEFAULT_BASE_URL})",
+    )
+    parser.add_argument(
         "--model",
-        default=DEFAULT_MODEL,
-        help=f"Model ID to use (default: {DEFAULT_MODEL})",
+        default=None,
+        help=f"Model ID to use (env: {MODEL_ENV_VAR}, default: {DEFAULT_MODEL})",
     )
     return parser.parse_args(argv)
 
@@ -1561,6 +1693,7 @@ def main(argv: list[str] | None = None) -> None:
     app = AgentTUI(
         working_directory=working_dir.resolve(),
         verbose=args.verbose,
+        base_url=args.base_url,
         model=args.model,
     )
     app.run()

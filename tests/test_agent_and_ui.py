@@ -115,6 +115,43 @@ class AgentCoreTests(unittest.TestCase):
                     self.assertEqual(from_session.api_key, "sk-session-777777")
                     self.assertEqual(from_session.source, "session")
 
+    def test_resolve_and_save_llm_config_base_url_and_model(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            ws_dir = tmp_path / "workspace"
+            xdg_dir = tmp_path / "xdg"
+            ws_dir.mkdir()
+            xdg_dir.mkdir()
+
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": str(xdg_dir)}, clear=False):
+                for key in ("LLM_API_KEY", "LLM_BASE_URL", "LLM_MODEL"):
+                    os.environ.pop(key, None)
+
+                defaults = agent.resolve_llm_config(working_directory=ws_dir)
+                self.assertEqual(defaults.base_url, "https://openrouter.ai/api/v1")
+                self.assertEqual(defaults.model, "openrouter/free")
+
+                agent.save_llm_config(
+                    "workspace",
+                    working_directory=ws_dir,
+                    api_key="sk-custom-1234",
+                    base_url="http://localhost:11434/v1",
+                    model="llama3.2",
+                )
+                ws_cfg = agent.resolve_llm_config(working_directory=ws_dir)
+                self.assertEqual(ws_cfg.api_key, "sk-custom-1234")
+                self.assertEqual(ws_cfg.base_url, "http://localhost:11434/v1")
+                self.assertEqual(ws_cfg.model, "llama3.2")
+                self.assertEqual(ws_cfg.base_url_source, "workspace .env")
+
+                with patch.dict(
+                    os.environ,
+                    {"LLM_BASE_URL": "https://api.openai.com/v1", "LLM_MODEL": "gpt-4o-mini"},
+                ):
+                    env_cfg = agent.resolve_llm_config(working_directory=ws_dir)
+                    self.assertEqual(env_cfg.base_url, "https://api.openai.com/v1")
+                    self.assertEqual(env_cfg.model, "gpt-4o-mini")
+
     def test_call_function_handles_invalid_json_and_unknown_tool(self) -> None:
         logs: list[str] = []
         bad_json = _make_tool_call("c1", "get_files_info", "{bad-json")
@@ -273,18 +310,32 @@ class TextualUITests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(app.working_directory, other_dir.resolve())
                     self.assertIn("unset", str(app.query_one("#btn-key", Button).label))
 
-                    # Configure session-only key
+                    # Configure session-only key, custom base URL, and model
                     await pilot.click("#btn-key")
                     await pilot.pause()
                     self.assertIsInstance(app.screen, ApiKeyScreen)
                     app.screen.query_one("#api-key-input", Input).value = "sk-session-only-9999"
+                    app.screen.query_one("#base-url-input", Input).value = "https://api.openai.com/v1"
+                    app.screen.query_one("#model-input", Input).value = "gpt-4o-mini"
                     await pilot.click("#btn-key-apply")
                     await pilot.pause()
 
                     self.assertEqual(app.session_api_key, "sk-session-only-9999")
+                    self.assertEqual(app.session_base_url, "https://api.openai.com/v1")
+                    self.assertEqual(app.session_model, "gpt-4o-mini")
                     self.assertIn("session", str(app.query_one("#btn-key", Button).label))
 
-                    # Slash commands: /help and /dir
+                    # Slash commands: /model, /base-url, /help, /dir
+                    prompt.value = "/model claude-sonnet-4-5"
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    self.assertEqual(app.session_model, "claude-sonnet-4-5")
+
+                    prompt.value = "/base-url http://localhost:11434/v1"
+                    await pilot.press("enter")
+                    await pilot.pause()
+                    self.assertEqual(app.session_base_url, "http://localhost:11434/v1")
+
                     prompt.value = "/help"
                     await pilot.press("enter")
                     await pilot.pause()
@@ -408,13 +459,26 @@ class TextualUITests(unittest.IsolatedAsyncioTestCase):
         )
         stdout = io.StringIO()
         with (
-            patch("sys.argv", ["ai-agent", "Check files", "--verbose"]),
-            patch("main.load_cli_env", return_value="sk-cli-test"),
-            patch("main.create_client", return_value=fake_client),
+            patch(
+                "sys.argv",
+                [
+                    "ai-agent",
+                    "Check files",
+                    "--verbose",
+                    "--base-url",
+                    "https://api.openai.com/v1",
+                    "--model",
+                    "gpt-4o-mini",
+                ],
+            ),
+            patch.dict(os.environ, {"LLM_API_KEY": "sk-cli-test"}, clear=False),
+            patch("main.create_client", return_value=fake_client) as mock_create_client,
             redirect_stdout(stdout),
         ):
             cli_main.main()
 
+        mock_create_client.assert_called_once_with("sk-cli-test", base_url="https://api.openai.com/v1")
+        self.assertEqual(fake_client.chat.completions.calls[0]["model"], "gpt-4o-mini")
         output = stdout.getvalue()
         self.assertIn("User prompt: Check files", output)
         self.assertIn("Prompt tokens: 15", output)
